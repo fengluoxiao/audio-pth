@@ -1,0 +1,14 @@
+node_modules/
+.pnpm-store/
+target/
+dist/
+tmp/
+.agents/
+.ref-OmniPlayer/
+
+*.log
+*.pid
+*.local
+
+.DS_Store
+Thumbs.db
