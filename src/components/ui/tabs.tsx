@@ -11,7 +11,7 @@ export function Tabs({
   items: Array<{ value: string; label: string }>;
 }) {
   return (
-    <div className="inline-flex rounded-md border border-slate-200 bg-white p-1 shadow-sm">
+    <div className="lggc-subtle inline-flex rounded-md p-1">
       {items.map((item) => (
         <button
           key={item.value}

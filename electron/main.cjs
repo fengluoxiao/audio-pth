@@ -17,6 +17,26 @@ function findFfmpegPath() {
   return findFile(root, exe);
 }
 
+function findPackagerPath() {
+  const exe = process.platform === "win32" ? "packager.exe" : "packager";
+  const root = path.join(__dirname, "..", "tmp", "tools");
+  return findFile(root, exe);
+}
+
+function findMp4boxPath() {
+  const exe = process.platform === "win32" ? "mp4box.exe" : "MP4Box";
+  const roots = [
+    path.join(__dirname, "..", "tmp", "tools"),
+    "C:\\Program Files\\GPAC",
+    "C:\\Program Files (x86)\\GPAC",
+  ];
+  for (const root of roots) {
+    const found = findFile(root, exe);
+    if (found) return found;
+  }
+  return null;
+}
+
 function findFile(root, name) {
   if (!fs.existsSync(root)) return null;
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
@@ -101,12 +121,16 @@ ipcMain.handle("sidecar:senderStatus", async () => {
 ipcMain.handle("sidecar:startSender", async (_, filePath, port = 7788, title = "Atmos Source", selectedFfmpegPath) => {
   stopSender();
   const ffmpegPath = selectedFfmpegPath || findFfmpegPath();
+  const packagerPath = findPackagerPath();
+  const mp4boxPath = findMp4boxPath();
   senderProcess = spawn(sidecarPath(), ["serve", filePath, "0.0.0.0", String(port), title], {
     windowsHide: true,
     cwd: path.join(__dirname, ".."),
     env: {
       ...process.env,
       ...(ffmpegPath ? { AUDIO_PTH_FFMPEG: ffmpegPath } : {}),
+      ...(packagerPath ? { AUDIO_PTH_PACKAGER: packagerPath } : {}),
+      ...(mp4boxPath ? { AUDIO_PTH_MP4BOX: mp4boxPath } : {}),
     },
   });
 
@@ -120,7 +144,7 @@ ipcMain.handle("sidecar:startSender", async (_, filePath, port = 7788, title = "
         try {
           resolve(JSON.parse(text.trim()));
         } catch {
-          resolve({ playlistUrl: `http://127.0.0.1:${port}/stream.m3u` });
+          resolve({ playlistUrl: `http://127.0.0.1:${port}/stream.m3u8` });
         }
       }
     });

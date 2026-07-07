@@ -77,8 +77,8 @@ fn print_help() {
     println!("audio-sidecar");
     println!("  index <source.eac3>");
     println!("  slice <source.eac3> <output.eac3> <start-ms> <end-ms>");
-    println!("  clip <source> <output.eac3|output.mp4> <start-ms> <end-ms>");
-    println!("  serve <source.eac3> [host] [port]");
+    println!("  clip <source> <output.eac3|output.mkv|output.mp4|output.m4a|output.zip> <start-ms> <end-ms>");
+    println!("  serve <source> [host] [port]");
     println!("  record <http-url> <output.eac3>");
 }
 
@@ -90,12 +90,12 @@ fn export_clip_file(source: &Path, output: &Path, start_ms: u64, end_ms: u64) ->
     if is_container_source(source) {
         return export_container_clip_file(source, output, start_ms, end_ms, format);
     }
-    if format.eq_ignore_ascii_case("mp4") {
+    if is_single_file_container_format(format) {
         let index = index_eac3_file(source).map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
         let (start, end) = index
             .byte_range_for_time(start_ms, end_ms)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid clip range"))?;
-        let bytes = mux_raw_eac3_range_to_mp4(source, start, end)?;
+        let bytes = mux_raw_eac3_range_to_container(source, start, end, format)?;
         fs::write(output, bytes)?;
         return Ok(());
     }
@@ -111,6 +111,21 @@ fn export_container_clip_file(
     end_ms: u64,
     format: &str,
 ) -> io::Result<()> {
+    let is_mp4 = is_fmp4_format(format);
+    let is_apple_mp4 = is_apple_mp4_format(format);
+    let is_mkv = format.eq_ignore_ascii_case("mkv");
+    let is_hls = format.eq_ignore_ascii_case("hls") || format.eq_ignore_ascii_case("zip");
+    if is_hls {
+        let body = export_hls_clip_zip(source, start_ms, end_ms)?;
+        fs::write(output, body)?;
+        return Ok(());
+    }
+    if is_apple_mp4 {
+        let body = export_apple_mp4_clip_with_mp4box(source, start_ms, end_ms)?;
+        fs::write(output, body)?;
+        return Ok(());
+    }
+
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -119,7 +134,6 @@ fn export_container_clip_file(
     })?;
     let start = format_seconds(start_ms);
     let duration = format_seconds(end_ms.saturating_sub(start_ms));
-    let is_mp4 = format.eq_ignore_ascii_case("mp4");
     let mut command = Command::new(&ffmpeg);
     command
         .args(["-y", "-hide_banner", "-loglevel", "error"])
@@ -128,8 +142,8 @@ fn export_container_clip_file(
         .arg(source)
         .args(["-t", &duration, "-map", "0:a:0", "-c", "copy"]);
     if is_mp4 {
-        command.args(["-movflags", "+faststart"]);
-    } else {
+        command.args(["-movflags", "+frag_keyframe+delay_moov+default_base_moof"]);
+    } else if !is_mkv {
         command.args(["-f", "eac3"]);
     }
     let result = command.arg(output).output()?;
@@ -150,7 +164,14 @@ fn export_container_clip_file(
     Ok(())
 }
 
-fn mux_raw_eac3_range_to_mp4(source: &Path, start: u64, end: u64) -> io::Result<Vec<u8>> {
+fn mux_raw_eac3_range_to_container(source: &Path, start: u64, end: u64, format: &str) -> io::Result<Vec<u8>> {
+    if is_apple_mp4_format(format) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Apple MP4 export needs an MP4/M4A source; raw E-AC-3 is not supported in the no-ffmpeg path",
+        ));
+    }
+
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -164,24 +185,29 @@ fn mux_raw_eac3_range_to_mp4(source: &Path, start: u64, end: u64) -> io::Result<
     let base = env::temp_dir().join(format!("audio-pth-cli-{stamp}-{}", std::process::id()));
     fs::create_dir_all(&base)?;
     let eac3_path = base.join("clip.eac3");
-    let mp4_path = base.join("clip.mp4");
+    let output_path = base.join(if format.eq_ignore_ascii_case("mkv") { "clip.mkv" } else { "clip.mp4" });
     let result = (|| -> io::Result<Vec<u8>> {
         copy_byte_range(source, &eac3_path, start, end)
             .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
-        let output = Command::new(&ffmpeg)
+        let mut command = Command::new(&ffmpeg);
+        command
             .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "eac3", "-i"])
             .arg(&eac3_path)
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&mp4_path)
-            .output()?;
+            .args(["-c", "copy"]);
+        if is_fmp4_format(format) {
+            command.args(["-movflags", "+frag_keyframe+delay_moov+default_base_moof"]);
+        }
+        let output = command.arg(&output_path).output()?;
         if !output.status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!("ffmpeg mp4 mux failed: {}", String::from_utf8_lossy(&output.stderr)),
+                format!("ffmpeg mux failed: {}", String::from_utf8_lossy(&output.stderr)),
             ));
         }
-        let mut body = fs::read(&mp4_path)?;
-        ensure_dolby_brand(&mut body);
+        let mut body = fs::read(&output_path)?;
+        if is_fmp4_format(format) {
+            ensure_dolby_brand(&mut body);
+        }
         Ok(body)
     })();
     let _ = fs::remove_dir_all(&base);
@@ -190,7 +216,19 @@ fn mux_raw_eac3_range_to_mp4(source: &Path, start: u64, end: u64) -> io::Result<
 
 fn serve(source: PathBuf, host: &str, port: u16, title: &str) -> io::Result<()> {
     let listener = TcpListener::bind((host, port))?;
+    let hls_dir = if is_container_source(&source) {
+        match prepare_fmp4_hls(&source) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                eprintln!("hls prepare failed, falling back to direct source stream: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let source = Arc::new(source);
+    let hls_dir = Arc::new(hls_dir);
     let file_name = source
         .file_name()
         .and_then(|name| name.to_str())
@@ -203,7 +241,7 @@ fn serve(source: PathBuf, host: &str, port: u16, title: &str) -> io::Result<()> 
     let bytes_served = Arc::new(AtomicU64::new(0));
 
     println!(
-        "{{\"playlistUrl\":\"http://127.0.0.1:{port}/stream.m3u\",\"streamUrl\":\"http://127.0.0.1:{port}/stream/{file_name}\"}}"
+        "{{\"playlistUrl\":\"http://127.0.0.1:{port}/stream.m3u8\",\"streamUrl\":\"http://127.0.0.1:{port}/stream/{file_name}\"}}"
     );
 
     for incoming in listener.incoming() {
@@ -211,9 +249,10 @@ fn serve(source: PathBuf, host: &str, port: u16, title: &str) -> io::Result<()> 
         let source = Arc::clone(&source);
         let file_name = file_name.clone();
         let title = Arc::clone(&title);
+        let hls_dir = Arc::clone(&hls_dir);
         let bytes_served = Arc::clone(&bytes_served);
         thread::spawn(move || {
-            if let Err(err) = handle_client(stream, &source, &file_name, &title, duration_ms, &bytes_served, port) {
+            if let Err(err) = handle_client(stream, &source, &file_name, &title, duration_ms, &bytes_served, port, hls_dir.as_deref()) {
                 eprintln!("client error: {err}");
             }
         });
@@ -230,6 +269,7 @@ fn handle_client(
     duration_ms: u64,
     bytes_served: &AtomicU64,
     port: u16,
+    hls_dir: Option<&Path>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
@@ -259,7 +299,10 @@ fn handle_client(
     }
 
     match path {
-        "/" | "/stream.m3u" => {
+        "/" | "/stream.m3u" | "/stream.m3u8" => {
+            if hls_dir.is_some() {
+                return write_hls_master(&mut stream);
+            }
             let body = format!(
                 "#EXTM3U\n#EXTINF:{:.3},{title}\nhttp://{host_header}/stream/{file_name}\n",
                 duration_ms as f64 / 1000.0
@@ -271,6 +314,13 @@ fn handle_client(
                 body.as_bytes(),
                 &[("Cache-Control", "no-store")],
             )
+        }
+        path if path.starts_with("/hls/") => {
+            if let Some(dir) = hls_dir {
+                write_hls_file_response(&mut stream, dir, path)
+            } else {
+                write_response(&mut stream, "404 Not Found", "text/plain", b"hls not prepared", &[])
+            }
         }
         path if path.starts_with("/stream/") => write_file_response(&mut stream, source, range_header, bytes_served),
         path if path.starts_with("/clip") => write_clip_response(&mut stream, source, path),
@@ -315,6 +365,13 @@ fn write_clip_response(stream: &mut TcpStream, source: &Path, path: &str) -> io:
     if end_ms <= start_ms {
         return write_response(stream, "400 Bad Request", "text/plain", b"invalid time range", &[]);
     }
+    if format.eq_ignore_ascii_case("source") {
+        return write_source_download_response(stream, source);
+    }
+    eprintln!(
+        "clip request format={format} startMs={start_ms} endMs={end_ms} source={}",
+        source.display()
+    );
 
     if is_container_source(source) {
         return write_container_clip_response(stream, source, start_ms, end_ms, format);
@@ -325,8 +382,8 @@ fn write_clip_response(stream: &mut TcpStream, source: &Path, path: &str) -> io:
         .byte_range_for_time(start_ms, end_ms)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid clip range"))?;
 
-    if format.eq_ignore_ascii_case("mp4") {
-        return write_clip_mp4_response(stream, source, start, end);
+    if is_single_file_container_format(format) {
+        return write_clip_container_response(stream, source, start, end, format);
     }
 
     let mut file = File::open(source)?;
@@ -350,6 +407,32 @@ fn write_clip_response(stream: &mut TcpStream, source: &Path, path: &str) -> io:
     Ok(())
 }
 
+fn write_source_download_response(stream: &mut TcpStream, source: &Path) -> io::Result<()> {
+    let mut file = File::open(source)?;
+    let len = file.metadata()?.len();
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("source.mp4");
+    let content_type = if file_name.ends_with(".m4a") {
+        "audio/mp4"
+    } else if file_name.ends_with(".mp4") {
+        "video/mp4"
+    } else if file_name.ends_with(".mkv") {
+        "video/x-matroska"
+    } else {
+        "application/octet-stream"
+    };
+    eprintln!("source copy download bytes={len} source={}", source.display());
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length\r\nContent-Disposition: attachment; filename=\"{}\"\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+        sanitize_header_value(file_name)
+    )?;
+    io::copy(&mut file, stream)?;
+    Ok(())
+}
+
 fn write_container_clip_response(
     stream: &mut TcpStream,
     source: &Path,
@@ -357,6 +440,10 @@ fn write_container_clip_response(
     end_ms: u64,
     format: &str,
 ) -> io::Result<()> {
+    if is_apple_mp4_format(format) {
+        return write_apple_mp4_clip_response(stream, source, start_ms, end_ms);
+    }
+
     let Some(ffmpeg) = find_ffmpeg() else {
         return write_response(
             stream,
@@ -372,8 +459,19 @@ fn write_container_clip_response(
         .unwrap_or(0);
     let base = env::temp_dir().join(format!("audio-pth-container-{stamp}-{}", std::process::id()));
     fs::create_dir_all(&base)?;
-    let is_mp4 = format.eq_ignore_ascii_case("mp4");
-    let output_path = base.join(if is_mp4 { "clip.mp4" } else { "clip.eac3" });
+    let is_mp4 = is_fmp4_format(format);
+    let is_mkv = format.eq_ignore_ascii_case("mkv");
+    let is_hls = format.eq_ignore_ascii_case("hls") || format.eq_ignore_ascii_case("zip");
+    if is_hls {
+        return write_hls_clip_zip_response(stream, source, start_ms, end_ms);
+    }
+    let output_path = base.join(if is_mp4 {
+        "clip.mp4"
+    } else if is_mkv {
+        "clip.mkv"
+    } else {
+        "clip.eac3"
+    });
     let start = format_seconds(start_ms);
     let duration = format_seconds(end_ms.saturating_sub(start_ms));
 
@@ -386,8 +484,8 @@ fn write_container_clip_response(
             .arg(source)
             .args(["-t", &duration, "-map", "0:a:0", "-c", "copy"]);
         if is_mp4 {
-            command.args(["-movflags", "+faststart"]);
-        } else {
+            command.args(["-movflags", "+frag_keyframe+delay_moov+default_base_moof"]);
+        } else if !is_mkv {
             command.args(["-f", "eac3"]);
         }
         let output = command.arg(&output_path).output()?;
@@ -420,7 +518,9 @@ fn write_container_clip_response(
         }
     };
     let (content_type, file_name) = if is_mp4 {
-        ("video/mp4", "clip.mp4")
+        ("video/mp4", "clip-fmp4.mp4")
+    } else if is_mkv {
+        ("video/x-matroska", "clip.mkv")
     } else {
         ("audio/eac3", "clip.eac3")
     };
@@ -430,6 +530,117 @@ fn write_container_clip_response(
         body.len()
     )?;
     stream.write_all(&body)
+}
+
+fn write_apple_mp4_clip_response(
+    stream: &mut TcpStream,
+    source: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> io::Result<()> {
+    let body = match export_apple_mp4_clip_with_mp4box(source, start_ms, end_ms) {
+        Ok(body) => body,
+        Err(err) => {
+            let message = format!("Apple MP4 export failed: {err}");
+            return write_response(
+                stream,
+                "500 Internal Server Error",
+                "text/plain",
+                message.as_bytes(),
+                &[],
+            );
+        }
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length\r\nContent-Disposition: attachment; filename=\"clip-apple.m4a\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
+
+fn export_apple_mp4_clip_with_mp4box(source: &Path, start_ms: u64, end_ms: u64) -> io::Result<Vec<u8>> {
+    let packager = find_packager().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Shaka Packager not found; set AUDIO_PTH_PACKAGER or put packager.exe in tmp/tools",
+        )
+    })?;
+    let ffmpeg = find_ffmpeg().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "ffmpeg not found; single-file clip export needs ffmpeg for time slicing",
+        )
+    })?;
+    eprintln!(
+        "Apple M4A single-file export via Shaka: source={} startMs={start_ms} endMs={end_ms}",
+        source.display()
+    );
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let base = env::temp_dir().join(format!("audio-pth-shaka-single-{stamp}-{}", std::process::id()));
+    fs::create_dir_all(&base)?;
+    let result = export_single_m4a_with_shaka(source, &ffmpeg, &packager, &base, start_ms, end_ms);
+    let _ = fs::remove_dir_all(&base);
+    result
+}
+
+fn export_single_m4a_with_shaka(
+    source: &Path,
+    ffmpeg: &Path,
+    packager: &Path,
+    base: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> io::Result<Vec<u8>> {
+    let clip = base.join("clip.mp4");
+    let output_path = base.join("clip-apple.m4a");
+    let start = format_seconds(start_ms);
+    let duration = format_seconds(end_ms.saturating_sub(start_ms));
+    let ffmpeg_output = Command::new(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error"])
+        .args(["-ss", &start])
+        .arg("-i")
+        .arg(source)
+        .args(["-t", &duration, "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart"])
+        .arg(&clip)
+        .output()?;
+    if !ffmpeg_output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "ffmpeg clip for Shaka single-file export failed: {}",
+                String::from_utf8_lossy(&ffmpeg_output.stderr)
+            ),
+        ));
+    }
+
+    let descriptor = format!(
+        "input={},stream=audio,output={}",
+        clip.display(),
+        output_path.display()
+    );
+    let packager_output = Command::new(packager)
+        .current_dir(base)
+        .arg(descriptor)
+        .arg("--segment_duration")
+        .arg("4")
+        .output()?;
+    if !packager_output.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "Shaka Packager single-file export failed: {}",
+                String::from_utf8_lossy(&packager_output.stderr)
+            ),
+        ));
+    }
+
+    let mut body = fs::read(output_path)?;
+    ensure_dolby_brand(&mut body);
+    Ok(body)
 }
 
 fn is_container_source(source: &Path) -> bool {
@@ -443,63 +654,165 @@ fn is_container_source(source: &Path) -> bool {
     )
 }
 
-fn format_seconds(milliseconds: u64) -> String {
-    format!("{:.3}", milliseconds as f64 / 1000.0)
+fn is_fmp4_format(format: &str) -> bool {
+    format.eq_ignore_ascii_case("mp4") || format.eq_ignore_ascii_case("fmp4")
 }
 
-fn write_clip_mp4_response(stream: &mut TcpStream, source: &Path, start: u64, end: u64) -> io::Result<()> {
-    let Some(ffmpeg) = find_ffmpeg() else {
-        return write_response(
-            stream,
-            "500 Internal Server Error",
-            "text/plain",
-            b"ffmpeg not found; MP4 export needs ffmpeg",
-            &[],
-        );
-    };
+fn is_apple_mp4_format(format: &str) -> bool {
+    matches!(
+        format.to_ascii_lowercase().as_str(),
+        "applemp4" | "apple-mp4" | "applem4a" | "apple-m4a" | "apple" | "m4a"
+    )
+}
+
+fn is_single_file_container_format(format: &str) -> bool {
+    is_fmp4_format(format) || is_apple_mp4_format(format) || format.eq_ignore_ascii_case("mkv")
+}
+
+fn prepare_fmp4_hls(source: &Path) -> io::Result<PathBuf> {
+    let packager = find_packager().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Shaka Packager not found; set AUDIO_PTH_PACKAGER or put packager.exe in tmp/tools",
+        )
+    })?;
+    prepare_shaka_hls(source, &packager, None)
+}
+
+fn prepare_shaka_hls(source: &Path, packager: &Path, range: Option<(u64, u64)>) -> io::Result<PathBuf> {
+    let ffmpeg = find_ffmpeg();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0);
-    let base = env::temp_dir().join(format!("audio-pth-{stamp}-{}", std::process::id()));
+    let base = env::temp_dir().join(format!("audio-pth-shaka-hls-{stamp}-{}", std::process::id()));
     fs::create_dir_all(&base)?;
-    let eac3_path = base.join("clip.eac3");
-    let mp4_path = base.join("clip.mp4");
-
-    let result = (|| -> io::Result<Vec<u8>> {
-        copy_byte_range(source, &eac3_path, start, end)
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    let input = if let Some((start_ms, end_ms)) = range {
+        let ffmpeg = ffmpeg.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "ffmpeg not found; Shaka HLS clip export needs ffmpeg for time slicing",
+            )
+        })?;
+        let clip = base.join("clip.mp4");
+        let start = format_seconds(start_ms);
+        let duration = format_seconds(end_ms.saturating_sub(start_ms));
         let output = Command::new(&ffmpeg)
-            .args([
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "eac3",
-                "-i",
-            ])
-            .arg(&eac3_path)
-            .args(["-c", "copy", "-movflags", "+faststart"])
-            .arg(&mp4_path)
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(["-ss", &start])
+            .arg("-i")
+            .arg(source)
+            .args(["-t", &duration, "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart"])
+            .arg(&clip)
             .output()?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = fs::remove_dir_all(&base);
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!("ffmpeg mp4 mux failed: {stderr}"),
+                format!("ffmpeg clip for Shaka failed: {}", String::from_utf8_lossy(&output.stderr)),
             ));
         }
-        let mut mp4 = fs::read(&mp4_path)?;
-        ensure_dolby_brand(&mut mp4);
-        Ok(mp4)
-    })();
+        clip
+    } else {
+        source.to_path_buf()
+    };
 
-    let _ = fs::remove_dir_all(&base);
-    let body = match result {
+    let input_for_packager = if input.parent() == Some(base.as_path()) {
+        input
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("clip.mp4")
+            .to_string()
+    } else {
+        input.display().to_string()
+    };
+    let descriptor = format!(
+        "input={input_for_packager},stream=audio,init_segment=init.mp4,segment_template=seg-$Number$.m4s,playlist_name=audio.m3u8,hls_group_id=audio,hls_name=Atmos"
+    );
+    let master = base.join("master.m3u8");
+    let output = Command::new(packager)
+        .current_dir(&base)
+        .arg(descriptor)
+        .arg("--hls_master_playlist_output")
+        .arg(master.file_name().and_then(|name| name.to_str()).unwrap_or("master.m3u8"))
+        .output()?;
+    if !output.status.success() {
+        let _ = fs::remove_dir_all(&base);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("Shaka Packager HLS failed: {}", String::from_utf8_lossy(&output.stderr)),
+        ));
+    }
+    Ok(base)
+}
+
+fn write_hls_master(stream: &mut TcpStream) -> io::Result<()> {
+    let body = shaka_master_for_served_hls("/hls/audio.m3u8");
+    write_response(
+        stream,
+        "200 OK",
+        "application/vnd.apple.mpegurl",
+        body.as_bytes(),
+        &[("Cache-Control", "no-store")],
+    )
+}
+
+fn hls_master_playlist(audio_uri: &str, channels: &str) -> String {
+    format!(
+        "{}{}{}{}{}{}\n",
+        "#EXTM3U\n",
+        "#EXT-X-VERSION:7\n",
+        "#EXT-X-INDEPENDENT-SEGMENTS\n",
+        &format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Atmos\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"{channels}\",URI=\"{audio_uri}\"\n"),
+        "#EXT-X-STREAM-INF:BANDWIDTH=1024000,CODECS=\"ec-3\",AUDIO=\"audio\"\n",
+        audio_uri
+    )
+}
+
+fn shaka_master_for_served_hls(audio_uri: &str) -> String {
+    hls_master_playlist(audio_uri, "16/JOC")
+}
+
+fn write_hls_file_response(stream: &mut TcpStream, hls_dir: &Path, request_path: &str) -> io::Result<()> {
+    let name = request_path
+        .trim_start_matches("/hls/")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    if name.contains('/') || name.contains('\\') || name.contains("..") || name.is_empty() {
+        return write_response(stream, "400 Bad Request", "text/plain", b"invalid hls path", &[]);
+    }
+    let path = hls_dir.join(name);
+    if !path.is_file() {
+        return write_response(stream, "404 Not Found", "text/plain", b"hls file not found", &[]);
+    }
+    let body = fs::read(path)?;
+    let content_type = if name.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if name.ends_with(".mp4") || name.ends_with(".m4s") {
+        "video/iso.segment"
+    } else {
+        "application/octet-stream"
+    };
+    write_response(
+        stream,
+        "200 OK",
+        content_type,
+        &body,
+        &[("Cache-Control", "no-store")],
+    )
+}
+
+fn write_hls_clip_zip_response(
+    stream: &mut TcpStream,
+    source: &Path,
+    start_ms: u64,
+    end_ms: u64,
+) -> io::Result<()> {
+    let body = match export_hls_clip_zip(source, start_ms, end_ms) {
         Ok(body) => body,
         Err(err) => {
-            let message = format!("mp4 export failed: {err}");
+            let message = format!("hls clip export failed: {err}");
             return write_response(
                 stream,
                 "500 Internal Server Error",
@@ -511,7 +824,226 @@ fn write_clip_mp4_response(stream: &mut TcpStream, source: &Path, start: u64, en
     };
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length\r\nContent-Disposition: attachment; filename=\"clip.mp4\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length\r\nContent-Disposition: attachment; filename=\"clip-hls.zip\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)
+}
+
+fn export_hls_clip_zip(source: &Path, start_ms: u64, end_ms: u64) -> io::Result<Vec<u8>> {
+    let packager = find_packager().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Shaka Packager not found; set AUDIO_PTH_PACKAGER or put packager.exe in tmp/tools",
+        )
+    })?;
+    let dir = prepare_shaka_hls(source, &packager, Some((start_ms, end_ms)))?;
+    let result = zip_hls_dir(&dir, Some("master.m3u8"));
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
+fn zip_hls_dir(dir: &Path, existing_master: Option<&str>) -> io::Result<Vec<u8>> {
+    let mut files = Vec::new();
+    if existing_master.is_none() {
+        let master = hls_master_playlist("audio.m3u8", "16/JOC");
+        files.push(("master.m3u8".to_string(), master.into_bytes()));
+    }
+    let mut entries = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name == "clip.mp4" {
+            continue;
+        }
+        let zip_name = if Some(name) == existing_master {
+            "master.m3u8"
+        } else {
+            name
+        };
+        files.push((zip_name.to_string(), fs::read(path)?));
+    }
+    create_store_zip(files)
+}
+
+fn create_store_zip(files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<u8>> {
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    let file_count = u16::try_from(files.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many zip entries"))?;
+    for (name, data) in files {
+        let name_bytes = name.as_bytes();
+        let crc = crc32(&data);
+        let offset = zip.len() as u32;
+        write_u32(&mut zip, 0x04034b50);
+        write_u16(&mut zip, 20);
+        write_u16(&mut zip, 0);
+        write_u16(&mut zip, 0);
+        write_u16(&mut zip, 0);
+        write_u16(&mut zip, 0);
+        write_u32(&mut zip, crc);
+        write_u32(&mut zip, data.len() as u32);
+        write_u32(&mut zip, data.len() as u32);
+        write_u16(&mut zip, name_bytes.len() as u16);
+        write_u16(&mut zip, 0);
+        zip.extend_from_slice(name_bytes);
+        zip.extend_from_slice(&data);
+
+        write_u32(&mut central, 0x02014b50);
+        write_u16(&mut central, 20);
+        write_u16(&mut central, 20);
+        write_u16(&mut central, 0);
+        write_u16(&mut central, 0);
+        write_u16(&mut central, 0);
+        write_u16(&mut central, 0);
+        write_u32(&mut central, crc);
+        write_u32(&mut central, data.len() as u32);
+        write_u32(&mut central, data.len() as u32);
+        write_u16(&mut central, name_bytes.len() as u16);
+        write_u16(&mut central, 0);
+        write_u16(&mut central, 0);
+        write_u16(&mut central, 0);
+        write_u16(&mut central, 0);
+        write_u32(&mut central, 0);
+        write_u32(&mut central, offset);
+        central.extend_from_slice(name_bytes);
+    }
+    let central_offset = zip.len() as u32;
+    let central_size = central.len() as u32;
+    zip.extend_from_slice(&central);
+    write_u32(&mut zip, 0x06054b50);
+    write_u16(&mut zip, 0);
+    write_u16(&mut zip, 0);
+    write_u16(&mut zip, file_count);
+    write_u16(&mut zip, file_count);
+    write_u32(&mut zip, central_size);
+    write_u32(&mut zip, central_offset);
+    write_u16(&mut zip, 0);
+    Ok(zip)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn write_u16(output: &mut Vec<u8>, value: u16) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(output: &mut Vec<u8>, value: u32) {
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn format_seconds(milliseconds: u64) -> String {
+    format!("{:.3}", milliseconds as f64 / 1000.0)
+}
+
+fn write_clip_container_response(
+    stream: &mut TcpStream,
+    source: &Path,
+    start: u64,
+    end: u64,
+    format: &str,
+) -> io::Result<()> {
+    if is_apple_mp4_format(format) {
+        return write_response(
+            stream,
+            "500 Internal Server Error",
+            "text/plain",
+            b"Apple MP4 export needs an MP4/M4A source; raw E-AC-3 Apple MP4 muxing without ffmpeg is not supported",
+            &[],
+        );
+    }
+
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return write_response(
+            stream,
+            "500 Internal Server Error",
+            "text/plain",
+            b"ffmpeg not found; container export needs ffmpeg",
+            &[],
+        );
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let base = env::temp_dir().join(format!("audio-pth-{stamp}-{}", std::process::id()));
+    fs::create_dir_all(&base)?;
+    let eac3_path = base.join("clip.eac3");
+    let is_mp4 = is_fmp4_format(format);
+    let output_path = base.join(if is_mp4 { "clip.mp4" } else { "clip.mkv" });
+
+    let result = (|| -> io::Result<Vec<u8>> {
+        copy_byte_range(source, &eac3_path, start, end)
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+        let mut command = Command::new(&ffmpeg);
+        command
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "eac3",
+                "-i",
+            ])
+            .arg(&eac3_path)
+            .args(["-c", "copy"]);
+        if is_mp4 {
+            command.args(["-movflags", "+frag_keyframe+delay_moov+default_base_moof"]);
+        }
+        let output = command.arg(&output_path).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("ffmpeg mux failed: {stderr}"),
+            ));
+        }
+        let mut body = fs::read(&output_path)?;
+        if is_mp4 {
+            ensure_dolby_brand(&mut body);
+        }
+        Ok(body)
+    })();
+
+    let _ = fs::remove_dir_all(&base);
+    let body = match result {
+        Ok(body) => body,
+        Err(err) => {
+            let message = format!("container export failed: {err}");
+            return write_response(
+                stream,
+                "500 Internal Server Error",
+                "text/plain",
+                message.as_bytes(),
+                &[],
+            );
+        }
+    };
+    let (content_type, file_name) = if is_mp4 {
+        ("video/mp4", "clip-fmp4.mp4")
+    } else {
+        ("video/x-matroska", "clip.mkv")
+    };
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range, Content-Type\r\nAccess-Control-Expose-Headers: Content-Length\r\nContent-Disposition: attachment; filename=\"{file_name}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(&body)
@@ -537,6 +1069,44 @@ fn find_ffmpeg() -> Option<PathBuf> {
     ];
     for root in candidates {
         if let Some(path) = find_file_recursive(&root, exe_name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_packager() -> Option<PathBuf> {
+    if let Ok(path) = env::var("AUDIO_PTH_PACKAGER") {
+        let path = PathBuf::from(path);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let exe_name = if cfg!(windows) { "packager.exe" } else { "packager" };
+    let candidates = [
+        env::current_dir().ok()?.join("tmp").join("tools"),
+        env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf))?
+            .join("..")
+            .join("..")
+            .join("tmp")
+            .join("tools"),
+    ];
+    for root in candidates {
+        let path = root.join(exe_name);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    find_in_path(exe_name)
+}
+
+fn find_in_path(file_name: &str) -> Option<PathBuf> {
+    let paths = env::var_os("PATH")?;
+    for root in env::split_paths(&paths) {
+        let path = root.join(file_name);
+        if path.exists() {
             return Some(path);
         }
     }
@@ -587,6 +1157,13 @@ fn ensure_dolby_brand(mp4: &mut [u8]) {
     if compatible_end >= compatible_start + 4 {
         mp4[compatible_end - 4..compatible_end].copy_from_slice(b"dby1");
     }
+}
+
+fn sanitize_header_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_ascii_graphic() || ch == ' ' { ch } else { '_' })
+        .collect()
 }
 
 fn query_params(path: &str) -> Vec<(String, String)> {
